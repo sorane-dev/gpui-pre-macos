@@ -60,7 +60,7 @@ pub(crate) use window::*;
 pub(crate) use text_system::*;
 
 pub use platform::MacPlatform;
-// Added in ibisOffice's fork: see `text_system::set_font_smoothing`.
+#[cfg(feature = "font-kit")]
 pub use text_system::set_font_smoothing;
 
 trait BoolExt {

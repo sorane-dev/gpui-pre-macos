@@ -6,6 +6,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-15): implemented `PlatformTextSystem::font_variations` via CoreText `CTFontCopyVariation` (K0192).
 // Modified by ibis inc. for ibisOffice (2026-12-16): set `kCTParagraphStyleSpecifierBaseWritingDirection = kCTWritingDirectionLeftToRight` instead of `kCTTypesetterOptionForcedEmbeddingLevel = 0` so UBA shapes RTL runs (Arabic joining/ligatures, Hebrew visual order) while keeping LTR paragraph run order, and preserve each glyph's true UTF-8 string index (K0129).
 // Modified by masanork and ibis inc. for ibisOffice (2026-11-18): a configured administrative fallback (追加文字行政事務標準明朝) is assigned to the supplementary private-use characters directly, where CoreText's cascade chose LastResort (#251; masanork's change, taken with the author's agreement to the CLA).
+// Modified by ibis inc. for ibisOffice (2026-12-19): a face's weight is CoreText's weight trait mapped by AppKit's NSFontWeight constants, not font-kit's table (Helvetica Neue Medium's 0.23 became 530, and the Regular face was taken for 500), and of faces alike in weight and style the one CoreText gives for the family's name is taken (Avenir Book, not Avenir Roman) (#400).
 use anyhow::anyhow;
 use cocoa::appkit::CGFloat;
 use collections::{HashMap, HashSet};
@@ -225,7 +226,7 @@ impl PlatformTextSystem for MacTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| face_properties(&lock.fonts[font_id.0]))
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -236,6 +237,9 @@ impl PlatformTextSystem for MacTextSystem {
                     stretch: Default::default(),
                 },
             )?;
+            // Faces the weight and style do not tell apart (Avenir's Book and Roman are both 400 and upright): the one CoreText gives for the family's name,
+            // which is the face Word draws for it (Word for Mac 16.115 draws "Avenir Book" in Avenir-Book), not the first of the list.
+            let ix = family_default_among(&font.family, &candidates, &candidate_properties, ix, &lock.fonts);
 
             let font_id = candidates[ix];
             // A family without an italic or bold face (most Japanese fonts): the face found is drawn slanted or emboldened.
@@ -1371,6 +1375,47 @@ mod tests {
 /// The axis values (`wght`, `wdth`, ...) of `font` when it is an instance of a variable font,
 /// read from CoreText's `CTFontCopyVariation` dictionary; empty for a static font or a variable
 /// font at its default coordinates (modified by ibis inc., K0192).
+/// A face's properties with its weight on the CSS scale by AppKit's weight constants (`NSFontWeight*` in NSFontDescriptor.h: UltraLight -0.8, Thin -0.6, Light -0.4,
+/// Regular 0, Medium 0.23, Semibold 0.3, Bold 0.4, Heavy 0.56, Black 0.62 for 100..900), the values CoreText's weight trait takes (Helvetica Neue Medium's 0.23).
+/// font-kit maps the trait by a table of its own, on which 0.23 is 530, and the CSS matching then passed the Medium face over for the Regular one when 500 was
+/// asked. (The OS/2 usWeightClass is not used: some fonts leave it 400 in their bold faces, STIX Two Text's and Yuanti's.)
+fn face_properties(font: &FontKitFont) -> font_kit::properties::Properties {
+    const APPKIT_WEIGHTS: [f32; 9] = [-0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62];
+    use core_text::font_descriptor::TraitAccessors;
+    let mut properties = font.properties();
+    let trait_weight = font.native_font().all_traits().normalized_weight() as f32;
+    let i = APPKIT_WEIGHTS.iter().position(|&w| trait_weight < w).unwrap_or(APPKIT_WEIGHTS.len());
+    properties.weight = font_kit::properties::Weight(match i {
+        0 => 100.0,
+        9 => 900.0,
+        i => {
+            let (low, high) = (APPKIT_WEIGHTS[i - 1], APPKIT_WEIGHTS[i]);
+            100.0 * i as f32 + 100.0 * (trait_weight - low) / (high - low)
+        }
+    });
+    properties
+}
+
+/// Of the faces whose properties are the same as the best match's (`best`), the one CoreText gives for the family's name (its default face), if it is
+/// one of them; else `best`.
+fn family_default_among(
+    family: &str,
+    candidates: &[FontId],
+    properties: &[font_kit::properties::Properties],
+    best: usize,
+    fonts: &[FontKitFont],
+) -> usize {
+    let alike = |i: usize| properties[i].weight == properties[best].weight && properties[i].style == properties[best].style && properties[i].stretch == properties[best].stretch;
+    if (0..candidates.len()).filter(|&i| alike(i)).count() < 2 {
+        return best;
+    }
+    let Ok(default) = core_text::font::new_from_name(family, 12.0) else { return best };
+    let name = default.postscript_name();
+    (0..candidates.len())
+        .find(|&i| alike(i) && fonts[candidates[i].0].postscript_name().as_deref() == Some(name.as_str()))
+        .unwrap_or(best)
+}
+
 fn ct_font_variations(font: core_text::font::CTFontRef) -> Vec<([u8; 4], f32)> {
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     unsafe extern "C" {

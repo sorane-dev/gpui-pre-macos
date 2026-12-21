@@ -7,6 +7,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-16): set `kCTParagraphStyleSpecifierBaseWritingDirection = kCTWritingDirectionLeftToRight` instead of `kCTTypesetterOptionForcedEmbeddingLevel = 0` so UBA shapes RTL runs (Arabic joining/ligatures, Hebrew visual order) while keeping LTR paragraph run order, and preserve each glyph's true UTF-8 string index (K0129).
 // Modified by masanork and ibis inc. for ibisOffice (2026-11-18): a configured administrative fallback (追加文字行政事務標準明朝) is assigned to the supplementary private-use characters directly, where CoreText's cascade chose LastResort (#251; masanork's change, taken with the author's agreement to the CLA).
 // Modified by ibis inc. for ibisOffice (2026-12-19): a face's weight is CoreText's weight trait mapped by AppKit's NSFontWeight constants, not font-kit's table (Helvetica Neue Medium's 0.23 became 530, and the Regular face was taken for 500), and of faces alike in weight and style the one CoreText gives for the family's name is taken (Avenir Book, not Avenir Roman) (#400).
+// Modified by ibis inc. for ibisOffice (2026-12-21): a font without an 'm' is loaded, of the system (macOS's Symbol) as well as one added by `add_fonts`, but for one of colour glyphs (#400).
 use anyhow::anyhow;
 use cocoa::appkit::CGFloat;
 use collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ use core_text::{
     font::CTFont,
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
+        CTFontDescriptor, kCTFontColorGlyphsTrait, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
         kCTFontWidthTrait,
     },
     line::CTLine,
@@ -534,46 +535,22 @@ impl MacTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = HashSet::default();
-        // (Modified by ibis inc.: whether the family is one that was added by `add_fonts`; see the 'm' check below.)
-        let (family, added) = match self.memory_source.select_family_by_name(name) {
-            Ok(family) => (family, true),
-            Err(_) => (self.system_source.select_family_by_name(name)?, false),
+        let family = match self.memory_source.select_family_by_name(name) {
+            Ok(family) => family,
+            Err(_) => self.system_source.select_family_by_name(name)?,
         };
         for font in family.fonts() {
             let mut font = font.load()?;
 
             apply_features_and_fallbacks(&mut font, features, fallbacks)?;
-            // This block contains a precautionary fix to guard against loading fonts
-            // that might cause panics due to `.unwrap()`s up the chain.
-            {
-                // We use the 'm' character for text measurements in various spots
-                // (e.g., the editor). However, at time of writing some of those usages
-                // will panic if the font has no 'm' glyph.
-                //
-                // Therefore, we check up front that the font has the necessary glyph.
-                let has_m_glyph = font.glyph_for_char('m').is_some();
-
-                // HACK: The 'Segoe Fluent Icons' font does not have an 'm' glyph,
-                // but we need to be able to load it for rendering Windows icons in
-                // the Storybook (on macOS).
-                let is_segoe_fluent_icons = font.full_name() == "Segoe Fluent Icons";
-
-                // Modified by ibis inc.: a font that was added by `add_fonts` (the setup's downloads) is loaded without an 'm' too.
-                // The Digital Agency's Add Character_GJMincho has only the characters of its own (the Plane 16 private use
-                // area and the like, no Latin letters), and with this check the family was "not found" and a document set in it
-                // was drawn in Helvetica (#158). Text laid out with it still falls back for the characters it lacks.
-                if !has_m_glyph && !is_segoe_fluent_icons && !added {
-                    // I spent far too long trying to track down why a font missing the 'm'
-                    // character wasn't loading. This log statement will hopefully save
-                    // someone else from suffering the same fate.
-                    log::warn!(
-                        "font '{}' has no 'm' character and was not loaded",
-                        font.full_name()
-                    );
-                    continue;
-                }
+            // (Modified by ibis inc.: upstream skipped here a font with no 'm' glyph, which its editor measures text by. ibisOffice loads it: the Digital
+            // Agency's Add Character_GJMincho added by `add_fonts` has only its own characters (#158), and macOS's Symbol.ttf has Unicode's Greek and symbols
+            // (•, α, μ) and no Latin letters, which made a document's Symbol "not found" and drawn in Helvetica, whose • is 0.35 em where Symbol's, as Word's,
+            // is 0.46 em (#400). Text laid out with such a font still falls back for the characters it lacks. A font of colour glyphs with no 'm' (Apple Color
+            // Emoji) stays not loaded: the emoji of a run are drawn by CoreText's fallback, which they were before, and a line of them keeps its height.)
+            if font.glyph_for_char('m').is_none() && font.native_font().symbolic_traits() & kCTFontColorGlyphsTrait != 0 {
+                continue;
             }
-
             // We've seen a number of panics in production caused by calling font.properties()
             // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
             // and to try and identify the incalcitrant font.

@@ -777,6 +777,9 @@ struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
+    // Last observed traffic-light visibility state, used to force a redraw on fullscreen
+    // top-edge hover reveal/hide transitions (modified by ibis inc., 2026-12-22: #490).
+    last_traffic_lights_visible: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -955,6 +958,42 @@ impl MacWindowState {
             let style_mask = self.native_window.styleMask();
             style_mask.contains(NSWindowStyleMask::NSFullScreenWindowMask)
         }
+    }
+
+    /// Returns whether macOS traffic light buttons are currently visible over the window's top-left
+    /// area (modified by ibis inc., 2026-12-22: #490).
+    /// Outside native fullscreen this is `true` (except in borderless simple fullscreen); in native
+    /// fullscreen it tracks whether AppKit's fullscreen titlebar window (`NSToolbarFullScreenWindow`
+    /// or the close button's host window) has slid down into the window's frame on top-edge hover.
+    fn traffic_lights_visible(&self) -> bool {
+        if self.simple_fullscreen_state.is_some() {
+            return false;
+        }
+        if !self.is_fullscreen() || self.is_exiting_fullscreen {
+            return true;
+        }
+        let Some(buttons) = self.traffic_light_buttons() else {
+            return false;
+        };
+        if buttons.close.isHiddenOrHasHiddenAncestor() {
+            return false;
+        }
+        if let Some(titlebar) = Self::titlebar_container(&buttons.close) {
+            if titlebar.isHidden() || titlebar.alphaValue() <= 0.01 {
+                return false;
+            }
+        }
+        let Some(close_window) = buttons.close.window() else {
+            return false;
+        };
+        if !close_window.isVisible() || close_window.alphaValue() <= 0.01 {
+            return false;
+        }
+        let btn_in_win = buttons.close.convertRect_toView(buttons.close.bounds(), None);
+        let btn_screen = close_window.convertRectToScreen(btn_in_win);
+        let win_screen = self.native_window().frame();
+        btn_screen.origin.y < win_screen.origin.y + win_screen.size.height - 1.0
+            && btn_screen.origin.y + btn_screen.size.height > win_screen.origin.y
     }
 
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
@@ -1210,6 +1249,7 @@ impl MacWindow {
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
                 is_exiting_fullscreen: false,
+                last_traffic_lights_visible: true,
                 simple_fullscreen_state: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
@@ -2068,6 +2108,10 @@ impl PlatformWindow for MacWindow {
                 .styleMask()
                 .contains(NSWindowStyleMask::NSFullScreenWindowMask)
         }
+    }
+
+    fn traffic_lights_visible(&self) -> bool {
+        self.0.lock().traffic_lights_visible()
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -3909,10 +3953,22 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    // Modified by ibis inc., 2026-12-22 (#490): detect macOS fullscreen traffic-light reveal/hide
+    // (top-edge hover) and force a frame render so the title row shifts immediately.
+    let visible = lock.traffic_lights_visible();
+    let options = if visible != lock.last_traffic_lights_visible {
+        lock.last_traffic_lights_visible = visible;
+        RequestFrameOptions {
+            require_presentation: true,
+            force_render: true,
+        }
+    } else {
+        Default::default()
+    };
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);
-        callback(Default::default());
+        callback(options);
         window_state.lock().request_frame_callback = Some(callback);
     }
 }

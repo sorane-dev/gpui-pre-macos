@@ -4178,7 +4178,8 @@ extern "C" fn attributed_substring_for_proposed_range(
 ) -> id {
     with_input_handler(this, |input_handler| {
         let range = range.to_range()?;
-        if range.is_empty() {
+        // Modified by ibis inc. (ibisOffice K0405): a password or a key is not given to an input method.
+        if range.is_empty() || input_handler.hides_text() {
             return None;
         }
         let mut adjusted: Option<Range<usize>> = None;

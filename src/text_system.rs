@@ -88,15 +88,19 @@ struct MacTextSystemState {
     fonts: Vec<FontKitFont>,
     font_selections: HashMap<Font, FontId>,
     font_ids_by_postscript_name: HashMap<String, FontId>,
+    /// Variable-font instances keyed by `(postscript_name, [(axis_tag, value_bits)])` so
+    /// different `wght` coordinates of the same variable face do not collide on one `FontId`.
+    font_ids_by_varied_postscript: HashMap<(String, Vec<([u8; 4], u32)>), FontId>,
     font_ids_by_font_key: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     postscript_names_by_font_id: HashMap<FontId, String>,
     /// Fonts loaded with the `kern` feature set to 0, laid out without
     /// kerning (CoreText does not turn kerning off for the feature alone).
     unkerned: HashSet<FontId>,
     // CoreText's cascade can return LastResort for a supplementary PUA even
-    // when the configured fallback has a cmap entry. Keep that face available
-    // for explicit assignment without selecting it as a primary metrics font.
-    administrative_fallbacks: HashMap<FontId, FontKitFont>,
+    // when the configured fallback has a cmap entry. Keep Plane-16 companion faces
+    // available (with synced `wght` variation coordinates) for explicit assignment
+    // without selecting them as a primary metrics font.
+    administrative_fallbacks: HashMap<FontId, Vec<FontKitFont>>,
     /// The CTFont of a font at a size, by font and the size's bits: creating
     /// one for every line made CoreText set up the font's tables each time
     /// (half of the time of laying out a line).
@@ -112,6 +116,9 @@ struct MacTextSystemState {
     /// `font_data` asks for it (the PDF export), so it is not in the heap
     /// otherwise (modified by ibis inc.: this was a copy of every font; K0068).
     added_font_data: HashMap<String, AddedFontData>,
+    /// Fallback lookup for `add_fonts` data by family name when a variable-font named instance
+    /// reports a different PostScript name than the default instance.
+    added_font_data_by_family: HashMap<String, AddedFontData>,
     /// Fonts drawn slanted and/or emboldened because their family has no italic or bold face (Japanese fonts such as
     /// Yu Mincho or MS Mincho): the font they copy, and whether they are emboldened and slanted (modified by ibis inc.).
     synthetic: HashMap<FontId, (FontId, bool, bool)>,
@@ -145,6 +152,7 @@ impl MacTextSystem {
             fonts: Vec::new(),
             font_selections: HashMap::default(),
             font_ids_by_postscript_name: HashMap::default(),
+            font_ids_by_varied_postscript: HashMap::default(),
             font_ids_by_font_key: HashMap::default(),
             postscript_names_by_font_id: HashMap::default(),
             unkerned: HashSet::default(),
@@ -153,6 +161,7 @@ impl MacTextSystem {
             font_files: HashMap::default(),
             font_tables: HashMap::default(),
             added_font_data: HashMap::default(),
+            added_font_data_by_family: HashMap::default(),
             synthetic: HashMap::default(),
             synthetic_ids: HashMap::default(),
             wanted_styles: HashMap::default(),
@@ -242,32 +251,101 @@ impl PlatformTextSystem for MacTextSystem {
             // which is the face Word draws for it (Word for Mac 16.115 draws "Avenir Book" in Avenir-Book), not the first of the list.
             let ix = family_default_among(&font.family, &candidates, &candidate_properties, ix, &lock.fonts);
 
-            let font_id = candidates[ix];
+            let mut font_id = candidates[ix];
             // A family without an italic or bold face (most Japanese fonts): the face found is drawn slanted or emboldened.
             let found = candidate_properties[ix];
             let want_italic = font.style != FontStyle::Normal;
             let want_bold = font.weight.0 >= 600.0;
+            // For a variable font with a `wght` axis (such as a Bunsen OTC added via `add_fonts`),
+            // instantiate the requested `wght` coordinate directly rather than synthesizing bold.
+            let mut effective_weight = found.weight.0;
+            if let Some((min_w, max_w)) =
+                ct_font_wght_range(lock.fonts[font_id.0].native_font().as_concrete_TypeRef())
+            {
+                let clamped = font.weight.0.clamp(min_w, max_w);
+                let current_wght = ct_font_variations(
+                    lock.fonts[font_id.0].native_font().as_concrete_TypeRef(),
+                )
+                .into_iter()
+                .find(|(tag, _)| tag == b"wght")
+                .map(|(_, val)| val);
+                if current_wght.map_or((clamped - effective_weight).abs() > 0.5, |cur| {
+                    (clamped - cur).abs() > 0.5
+                }) {
+                    let varied = apply_wght_variation(&lock.fonts[font_id.0], clamped);
+                    let varied_id = FontId(lock.fonts.len());
+                    if let Some(ps) = varied.postscript_name() {
+                        let vars_key: Vec<([u8; 4], u32)> =
+                            ct_font_variations(varied.native_font().as_concrete_TypeRef())
+                                .into_iter()
+                                .map(|(tag, val)| (tag, val.to_bits()))
+                                .collect();
+                        if !vars_key.is_empty() {
+                            lock.font_ids_by_varied_postscript
+                                .insert((ps.clone(), vars_key), varied_id);
+                        }
+                        lock.postscript_names_by_font_id.insert(varied_id, ps);
+                    }
+                    if lock.unkerned.contains(&font_id) {
+                        lock.unkerned.insert(varied_id);
+                    }
+                    lock.fonts.push(varied);
+                    font_id = varied_id;
+                }
+                effective_weight = clamped;
+            }
             let font_id = lock.ensure_synthetic(
                 font_id,
-                want_bold && found.weight.0 < 600.0,
+                want_bold && effective_weight < 600.0,
                 want_italic && found.style == FontkitStyle::Normal,
             );
             if want_bold || want_italic {
                 lock.wanted_styles.insert(font_id, (want_bold, want_italic));
             }
             if let Some(fallbacks) = font.fallbacks.as_ref() {
+                let primary_wght = ct_font_variations(
+                    lock.fonts[font_id.0].native_font().as_concrete_TypeRef(),
+                )
+                .into_iter()
+                .find(|(tag, _)| tag == b"wght")
+                .map(|(_, val)| val)
+                .unwrap_or(font.weight.0);
+                let mut admin_faces: Vec<FontKitFont> = Vec::new();
                 for family in fallbacks.fallback_list() {
-                    if !matches!(family.as_str(), "Add Character_GJMincho" | "追加文字行政事務標準明朝") {
+                    let found_family = lock
+                        .memory_source
+                        .select_family_by_name(family)
+                        .or_else(|_| lock.system_source.select_family_by_name(family));
+                    let Ok(found_family) = found_family else {
+                        continue;
+                    };
+                    let loaded: Vec<FontKitFont> = found_family
+                        .fonts()
+                        .iter()
+                        .filter_map(|handle| handle.load().ok())
+                        .collect();
+                    if loaded.is_empty() {
                         continue;
                     }
-                    let found = lock.memory_source.select_family_by_name(family)
-                        .or_else(|_| lock.system_source.select_family_by_name(family));
-                    if let Ok(found) = found
-                        && let Some(face) = found.fonts().iter().find_map(|handle| handle.load().ok())
-                    {
-                        lock.administrative_fallbacks.insert(font_id, face);
-                        break;
+                    let props: SmallVec<[_; 4]> = loaded.iter().map(face_properties).collect();
+                    let best = font_kit::matching::find_best_match(
+                        &props,
+                        &font_kit::properties::Properties {
+                            style: fontkit_style(font.style),
+                            weight: fontkit_weight(font.weight),
+                            stretch: Default::default(),
+                        },
+                    )
+                    .unwrap_or(0);
+                    let face = &loaded[best];
+                    if !ct_font_has_plane16(face.native_font().as_concrete_TypeRef()) {
+                        continue;
                     }
+                    let synced = apply_wght_variation(face, primary_wght);
+                    admin_faces.push(synced);
+                }
+                if !admin_faces.is_empty() {
+                    lock.administrative_fallbacks.insert(font_id, admin_faces);
                 }
             }
             lock.font_selections.insert(font.clone(), font_id);
@@ -296,6 +374,20 @@ impl PlatformTextSystem for MacTextSystem {
                 AddedFontData::Static(slice) => {
                     let data = Arc::new(slice.to_vec());
                     state.added_font_data.insert(name, AddedFontData::Shared(data.clone()));
+                    data
+                }
+            };
+            return Some((data, 0));
+        }
+        let family_name = font.family_name();
+        if let Some(added) = state.added_font_data_by_family.get(&family_name).cloned() {
+            let data = match added {
+                AddedFontData::Shared(data) => data,
+                AddedFontData::Static(slice) => {
+                    let data = Arc::new(slice.to_vec());
+                    state
+                        .added_font_data_by_family
+                        .insert(family_name, AddedFontData::Shared(data.clone()));
                     data
                 }
             };
@@ -343,6 +435,13 @@ impl PlatformTextSystem for MacTextSystem {
                 AddedFontData::Static(slice) => from_slice(slice, 0),
             };
         }
+        let family_name = font.family_name();
+        if let Some(added) = state.added_font_data_by_family.get(&family_name) {
+            return match added {
+                AddedFontData::Shared(data) => from_slice(data, 0),
+                AddedFontData::Static(slice) => from_slice(slice, 0),
+            };
+        }
         let path = font.native_font().copy_descriptor().font_path()?;
         use std::os::unix::fs::FileExt as _;
         let file = std::fs::File::open(&path).ok()?;
@@ -373,6 +472,9 @@ impl PlatformTextSystem for MacTextSystem {
         if let Some(name) = font.postscript_name()
             && state.added_font_data.contains_key(&name)
         {
+            return None;
+        }
+        if state.added_font_data_by_family.contains_key(&font.family_name()) {
             return None;
         }
         let path = font.native_font().copy_descriptor().font_path()?;
@@ -507,6 +609,12 @@ impl MacTextSystemState {
                     let font = core_graphics::font::CGFont::from_data_provider(data_provider)
                         .map_err(|()| anyhow!("Could not load an embedded font."))?;
                     let font = font_kit::loaders::core_text::Font::from_core_graphics_font(font);
+                    let family = font.family_name();
+                    if !family.is_empty() {
+                        self.added_font_data_by_family
+                            .entry(family)
+                            .or_insert(AddedFontData::Static(embedded_font));
+                    }
                     if let Some(name) = font.postscript_name() {
                         self.added_font_data.insert(name, AddedFontData::Static(embedded_font));
                     }
@@ -514,14 +622,24 @@ impl MacTextSystemState {
                 }
                 Cow::Owned(bytes) => {
                     let data = Arc::new(bytes);
-                    if let Some(name) = FontKitFont::from_bytes(data.clone(), 0).ok().and_then(|f| f.postscript_name()) {
-                        self.added_font_data.insert(name, AddedFontData::Shared(data.clone()));
+                    if let Ok(font) = FontKitFont::from_bytes(data.clone(), 0) {
+                        let family = font.family_name();
+                        if !family.is_empty() {
+                            self.added_font_data_by_family
+                                .entry(family)
+                                .or_insert_with(|| AddedFontData::Shared(data.clone()));
+                        }
+                        if let Some(name) = font.postscript_name() {
+                            self.added_font_data.insert(name, AddedFontData::Shared(data.clone()));
+                        }
                     }
                     Ok(Handle::from_memory(data, 0))
                 }
             })
             .collect::<Result<Vec<_>>>()?;
         self.memory_source.add_fonts(fonts.into_iter())?;
+        self.font_selections.clear();
+        self.font_ids_by_font_key.clear();
         Ok(())
     }
 
@@ -659,6 +777,25 @@ impl MacTextSystemState {
 
     fn id_for_native_font(&mut self, requested_font: CTFont) -> FontId {
         let postscript_name = requested_font.postscript_name();
+        let vars = ct_font_variations(requested_font.as_concrete_TypeRef());
+        if !vars.is_empty() {
+            let vars_key: Vec<([u8; 4], u32)> = vars
+                .into_iter()
+                .map(|(tag, val)| (tag, val.to_bits()))
+                .collect();
+            let key = (postscript_name, vars_key);
+            if let Some(font_id) = self.font_ids_by_varied_postscript.get(&key) {
+                return *font_id;
+            }
+            let font_id = FontId(self.fonts.len());
+            self.postscript_names_by_font_id
+                .insert(font_id, key.0.clone());
+            self.font_ids_by_varied_postscript.insert(key, font_id);
+            self.fonts.push(FontKitFont::from_native_font(
+                &requested_font.clone_with_font_size(16.0 as CGFloat),
+            ));
+            return font_id;
+        }
         if let Some(font_id) = self.font_ids_by_postscript_name.get(&postscript_name) {
             *font_id
         } else {
@@ -881,7 +1018,7 @@ impl MacTextSystemState {
                         string.set_attribute(cf_range, kCTKernAttributeName, &CFNumber::from(0.0f64));
                     }
                 }
-                if let Some(admin) = self.administrative_fallbacks.get(&run.font_id) {
+                if let Some(admins) = self.administrative_fallbacks.get(&run.font_id) {
                     let text_run = if utf16_start == 0 && text_run.encode_utf16().count() as isize != length {
                         text_run.trim_start_matches('\u{feff}')
                     } else {
@@ -889,7 +1026,7 @@ impl MacTextSystemState {
                     };
                     let mut offset = utf16_start;
                     let mut chars = text_run.chars().peekable();
-                    let mut fallback = None;
+                    let mut sized_admins: Vec<Option<CTFont>> = vec![None; admins.len()];
                     while let Some(c) = chars.next() {
                         let width = c.len_utf16() as isize;
                         let has_selector = chars.peek().copied().or_else(|| text.chars().next())
@@ -898,9 +1035,11 @@ impl MacTextSystemState {
                             && offset + width <= utf16_end
                             && !has_selector
                             && font.glyph_for_char(c).is_none()
-                            && admin.glyph_for_char(c).is_some()
+                            && let Some(idx) = admins.iter().position(|admin| admin.glyph_for_char(c).is_some())
                         {
-                            let fallback = fallback.get_or_insert_with(|| admin.native_font().clone_with_font_size(font_size.into()));
+                            let fallback = sized_admins[idx].get_or_insert_with(|| {
+                                admins[idx].native_font().clone_with_font_size(font_size.into())
+                            });
                             unsafe {
                                 string.set_attribute(CFRange::init(offset, width), kCTFontAttributeName, fallback);
                             }
@@ -937,7 +1076,10 @@ impl MacTextSystemState {
                     use core_text::font_descriptor::SymbolicTraitAccessors;
                     let traits = font.symbolic_traits();
                     let weight = unsafe { font.all_traits().get(kCTFontWeightTrait).downcast::<CFNumber>().and_then(|n| n.to_f64()).unwrap_or(0.0) };
-                    let has_bold = traits.is_bold() || weight >= 0.3;
+                    let varied_bold = ct_font_variations(font.as_concrete_TypeRef())
+                        .iter()
+                        .any(|(tag, val)| tag == b"wght" && *val >= 600.0);
+                    let has_bold = traits.is_bold() || weight >= 0.3 || varied_bold;
                     self.ensure_synthetic(font_id, want_bold && !has_bold, want_italic && !traits.is_italic())
                 }
                 None => font_id,
@@ -1435,6 +1577,176 @@ fn ct_font_variations(font: core_text::font::CTFontRef) -> Vec<([u8; 4], f32)> {
     }
     out.sort_by_key(|(tag, _)| *tag);
     out
+}
+
+/// Returns whether `font` has any glyph mapped in Unicode Plane 16 (Supplementary Private Use Area-B,
+/// `U+100000..=U+10FFFF`), used to identify administrative/GJ/EX companion fonts without hardcoding
+/// family names.
+fn ct_font_has_plane16(font: core_text::font::CTFontRef) -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    unsafe extern "C" {
+        fn CTFontCopyCharacterSet(font: core_text::font::CTFontRef) -> CFTypeRef;
+        fn CFCharacterSetHasMemberInPlane(the_set: CFTypeRef, the_plane: isize) -> u8;
+    }
+    let set = unsafe { CTFontCopyCharacterSet(font) };
+    if set.is_null() {
+        return false;
+    }
+    let has = unsafe { CFCharacterSetHasMemberInPlane(set, 16) != 0 };
+    unsafe { CFRelease(set) };
+    has
+}
+
+/// Returns the `(min, max)` coordinate range of the OpenType `wght` variation axis if `font` is a
+/// variable font that exposes one.
+fn ct_font_wght_range(font: core_text::font::CTFontRef) -> Option<(f32, f32)> {
+    use core_foundation::{
+        array::{CFArrayGetCount, CFArrayGetValueAtIndex},
+        base::CFRelease,
+        dictionary::CFDictionaryRef,
+        string::CFStringRef,
+    };
+    use core_foundation_sys::dictionary::CFDictionaryGetValue;
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        #[allow(non_upper_case_globals)]
+        static kCTFontVariationAxisIdentifierKey: CFStringRef;
+        #[allow(non_upper_case_globals)]
+        static kCTFontVariationAxisMinimumValueKey: CFStringRef;
+        #[allow(non_upper_case_globals)]
+        static kCTFontVariationAxisMaximumValueKey: CFStringRef;
+        fn CTFontCopyVariationAxes(font: core_text::font::CTFontRef) -> CFArrayRef;
+    }
+    let axes_ref = unsafe { CTFontCopyVariationAxes(font) };
+    if axes_ref.is_null() {
+        return None;
+    }
+    let count = unsafe { CFArrayGetCount(axes_ref) };
+    let wght_tag = i64::from(u32::from_be_bytes(*b"wght"));
+    let mut result = None;
+    for idx in 0..count {
+        let dict_ptr = unsafe { CFArrayGetValueAtIndex(axes_ref, idx) } as CFDictionaryRef;
+        if dict_ptr.is_null() {
+            continue;
+        }
+        let id_ptr = unsafe {
+            CFDictionaryGetValue(dict_ptr, kCTFontVariationAxisIdentifierKey as *const _)
+        };
+        if id_ptr.is_null() {
+            continue;
+        }
+        let id = unsafe { CFType::wrap_under_get_rule(id_ptr) }
+            .downcast::<CFNumber>()
+            .and_then(|n| n.to_i64());
+        if id != Some(wght_tag) {
+            continue;
+        }
+        let min_ptr = unsafe {
+            CFDictionaryGetValue(dict_ptr, kCTFontVariationAxisMinimumValueKey as *const _)
+        };
+        let max_ptr = unsafe {
+            CFDictionaryGetValue(dict_ptr, kCTFontVariationAxisMaximumValueKey as *const _)
+        };
+        if min_ptr.is_null() || max_ptr.is_null() {
+            continue;
+        }
+        let min = unsafe { CFType::wrap_under_get_rule(min_ptr) }
+            .downcast::<CFNumber>()
+            .and_then(|n| n.to_f64());
+        let max = unsafe { CFType::wrap_under_get_rule(max_ptr) }
+            .downcast::<CFNumber>()
+            .and_then(|n| n.to_f64());
+        if let (Some(min), Some(max)) = (min, max)
+            && min.is_finite()
+            && max.is_finite()
+            && max > min
+        {
+            result = Some((min as f32, max as f32));
+            break;
+        }
+    }
+    unsafe { CFRelease(axes_ref as _) };
+    result
+}
+
+/// Returns a copy of `font` with its `wght` variation coordinate set to `target_wght` (clamped to
+/// the font's axis range), or `font.clone()` unchanged when `font` has no `wght` axis.
+fn apply_wght_variation(font: &FontKitFont, target_wght: f32) -> FontKitFont {
+    use core_foundation::{
+        base::{CFRelease, kCFAllocatorDefault},
+        dictionary::{
+            CFDictionaryCreate, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
+        },
+        string::CFStringRef,
+    };
+    use core_text::font_descriptor::CTFontDescriptorCreateWithAttributes;
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        #[allow(non_upper_case_globals)]
+        static kCTFontVariationAttribute: CFStringRef;
+    }
+
+    let native = font.native_font();
+    let Some((min_w, max_w)) = ct_font_wght_range(native.as_concrete_TypeRef()) else {
+        return font.clone();
+    };
+    let clamped = target_wght.clamp(min_w, max_w);
+    let current = ct_font_variations(native.as_concrete_TypeRef())
+        .into_iter()
+        .find(|(tag, _)| tag == b"wght")
+        .map(|(_, v)| v);
+    if current.is_some_and(|v| (v - clamped).abs() <= 0.5) {
+        return font.clone();
+    }
+
+    let axis_id = CFNumber::from(u32::from_be_bytes(*b"wght") as i32);
+    let axis_val = CFNumber::from(f64::from(clamped));
+    unsafe {
+        let var_keys = [axis_id.as_CFTypeRef()];
+        let var_vals = [axis_val.as_CFTypeRef()];
+        let var_dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            var_keys.as_ptr(),
+            var_vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        if var_dict.is_null() {
+            return font.clone();
+        }
+        let attr_keys = [kCTFontVariationAttribute as *const _];
+        let attr_vals = [var_dict as *const _];
+        let attrs = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            attr_keys.as_ptr(),
+            attr_vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        CFRelease(var_dict as _);
+        if attrs.is_null() {
+            return font.clone();
+        }
+        let descriptor = CTFontDescriptorCreateWithAttributes(attrs);
+        CFRelease(attrs as _);
+        if descriptor.is_null() {
+            return font.clone();
+        }
+        let descriptor = CTFontDescriptor::wrap_under_create_rule(descriptor);
+        let new_font = CTFontCreateCopyWithAttributes(
+            native.as_concrete_TypeRef(),
+            0.0,
+            std::ptr::null(),
+            descriptor.as_concrete_TypeRef(),
+        );
+        if new_font.is_null() {
+            return font.clone();
+        }
+        let new_font = CTFont::wrap_under_create_rule(new_font);
+        FontKitFont::from_native_font(&new_font)
+    }
 }
 
 /// The index of the font with PostScript name `name` in the font file `read` reads from (0 for a file of one font, and for a name that is not found in a collection)

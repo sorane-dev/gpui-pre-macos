@@ -791,9 +791,11 @@ impl MacTextSystemState {
             self.postscript_names_by_font_id
                 .insert(font_id, key.0.clone());
             self.font_ids_by_varied_postscript.insert(key, font_id);
-            self.fonts.push(FontKitFont::from_native_font(
-                &requested_font.clone_with_font_size(16.0 as CGFloat),
-            ));
+            self.fonts.push(unsafe {
+                FontKitFont::from_native_font(
+                    &requested_font.clone_with_font_size(16.0 as CGFloat),
+                )
+            });
             return font_id;
         }
         if let Some(font_id) = self.font_ids_by_postscript_name.get(&postscript_name) {
